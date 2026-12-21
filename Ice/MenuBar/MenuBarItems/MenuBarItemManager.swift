@@ -317,6 +317,16 @@ extension MenuBarItemManager {
         }
     }
 
+    /// Returns the app that supplied a status icon for use as its fallback image.
+    func applicationForDisplay(for item: MenuBarItem) -> NSRunningApplication? {
+        if item.needsSourceApplicationForSection {
+            return sourceApplications[item.windowID].flatMap {
+                NSRunningApplication(processIdentifier: $0.processIdentifier)
+            }
+        }
+        return item.owningApplication
+    }
+
     /// Records initial placements and restores remembered sections without treating a system move as a user edit.
     func cacheItemsIfNeeded() async {
         guard !isUpdatingItemCache, !isMovingItem, nativeDragItem == nil else {

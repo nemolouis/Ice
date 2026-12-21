@@ -5,6 +5,7 @@
 
 import Cocoa
 import Combine
+import UniformTypeIdentifiers
 
 /// Cache for menu bar item images.
 final class MenuBarItemImageCache: ObservableObject {
@@ -84,22 +85,23 @@ final class MenuBarItemImageCache: ObservableObject {
         Logger.imageCache.debug("Skipping menu bar item image cache as \(reason)")
     }
 
-    /// Returns a Boolean value that indicates whether caching menu bar items failed for
-    /// the given section.
+    /// Returns the captured status image or a fallback for items macOS cannot capture.
     @MainActor
-    func cacheFailed(for section: MenuBarSection.Name) -> Bool {
-        guard ScreenCapture.cachedCheckPermissions() else {
+    func displayImage(for item: MenuBarItem, capture: CGImage?) -> NSImage {
+        if let capture, let screen {
+            let scale = screen.backingScaleFactor
+            return NSImage(cgImage: capture, size: CGSize(
+                width: CGFloat(capture.width) / scale,
+                height: CGFloat(capture.height) / scale
+            ))
+        }
+        let icon = appState?.itemManager.applicationForDisplay(for: item)?.icon
+            ?? NSWorkspace.shared.icon(for: .application)
+        let size = CGSize(width: 24, height: 18)
+        return NSImage(size: size, flipped: false) { bounds in
+            icon.draw(in: bounds.insetBy(dx: 3, dy: 0))
             return true
         }
-        let items = appState?.itemManager.itemCache[section] ?? []
-        guard !items.isEmpty else {
-            return false
-        }
-        let keys = Set(images.keys)
-        for item in items where keys.contains(item.info) {
-            return false
-        }
-        return true
     }
 
     /// Captures the images of the current menu bar items and returns a dictionary containing
@@ -137,57 +139,49 @@ final class MenuBarItemImageCache: ObservableObject {
             allBounds = allBounds.union(itemBounds)
         }
 
+        guard !windowIDs.isEmpty else {
+            return [:]
+        }
+
+        let composite: CGImage?
         if
-            let compositeImage = ScreenCapture.captureWindows(windowIDs, option: option),
-            CGFloat(compositeImage.width) == allBounds.width * backingScaleFactor
+            let captured = ScreenCapture.captureWindows(windowIDs, option: option),
+            CGFloat(captured.width) == allBounds.width * backingScaleFactor
         {
-            for windowID in windowIDs {
-                guard
-                    let itemInfo = itemInfosDict[windowID],
-                    let itemBounds = itemBoundsDict[windowID]
-                else {
-                    continue
-                }
-
-                let frame = CGRect(
-                    x: (itemBounds.origin.x - allBounds.origin.x) * backingScaleFactor,
-                    y: (itemBounds.origin.y - allBounds.origin.y) * backingScaleFactor,
-                    width: itemBounds.width * backingScaleFactor,
-                    height: itemBounds.height * backingScaleFactor
-                )
-
-                guard let itemImage = compositeImage.cropping(to: frame) else {
-                    continue
-                }
-
-                images[itemInfo] = itemImage
-            }
+            composite = captured
         } else {
-            Logger.imageCache.warning("Composite image capture failed. Attempting to capturing items individually.")
+            composite = nil
+        }
 
-            for windowID in windowIDs {
-                guard
-                    let itemInfo = itemInfosDict[windowID],
-                    let itemBounds = itemBoundsDict[windowID]
-                else {
-                    continue
-                }
+        for windowID in windowIDs {
+            guard let itemInfo = itemInfosDict[windowID], let itemBounds = itemBoundsDict[windowID] else {
+                continue
+            }
+            let compositeFrame = CGRect(
+                x: (itemBounds.minX - allBounds.minX) * backingScaleFactor,
+                y: (itemBounds.minY - allBounds.minY) * backingScaleFactor,
+                width: itemBounds.width * backingScaleFactor,
+                height: itemBounds.height * backingScaleFactor
+            )
+            if let image = composite?.cropping(to: compositeFrame), !image.isTransparent() {
+                images[itemInfo] = image
+                continue
+            }
 
-                let frame = CGRect(
-                    x: 0,
-                    y: ((itemBounds.height * backingScaleFactor) / 2) - (defaultItemThickness / 2),
-                    width: itemBounds.width * backingScaleFactor,
-                    height: defaultItemThickness
-                )
-
-                guard
-                    let itemImage = ScreenCapture.captureWindow(windowID, option: option),
-                    let croppedImage = itemImage.cropping(to: frame)
-                else {
-                    continue
-                }
-
-                images[itemInfo] = croppedImage
+            // A composite can contain valid images alongside fully transparent items.
+            // Retry those items individually, and keep any previous good image on failure.
+            let itemFrame = CGRect(
+                x: 0,
+                y: (compositeFrame.height - defaultItemThickness) / 2,
+                width: compositeFrame.width,
+                height: defaultItemThickness
+            )
+            if
+                let capture = ScreenCapture.captureWindow(windowID, option: option),
+                let image = capture.cropping(to: itemFrame),
+                !image.isTransparent()
+            {
+                images[itemInfo] = image
             }
         }
 
@@ -234,11 +228,10 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await MainActor.run { [newImages] in
+            self.screen = screen
+            self.menuBarHeight = screen.getMenuBarHeight()
             updateImages(for: appState.itemManager.itemCache, adding: newImages)
         }
-
-        self.screen = screen
-        self.menuBarHeight = screen.getMenuBarHeight()
     }
 
     /// Updates the cache for the given sections, if necessary.
