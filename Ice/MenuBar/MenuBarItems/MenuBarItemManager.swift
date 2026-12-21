@@ -105,6 +105,11 @@ final class MenuBarItemManager: ObservableObject {
     private var savedSections = (Defaults.dictionary(forKey: .menuBarItemSections) as? [String: String] ?? [:])
         .compactMapValues(MenuBarSection.Name.init(rawValue:))
 
+    private var sourceApplications = [CGWindowID: MenuBarItemSourceApplication]()
+    private var unresolvedSourceWindows = Set<CGWindowID>()
+    private var lastSourceLookup: Date?
+    private var pendingUserSections = [MenuBarItemInfo: MenuBarSection.Name]()
+
     private var isUpdatingItemCache = false
     private var movementModifiersAreReleased: Bool {
         let modifiers: NSEvent.ModifierFlags = [.shift, .control, .option, .command, .function]
@@ -223,16 +228,6 @@ extension MenuBarItemManager {
             }
         }
 
-        func uniquePreferenceKey(for item: MenuBarItem) -> String? {
-            guard
-                let key = item.sectionPreferenceKey,
-                items.lazy.filter({ $0.sectionPreferenceKey == key }).prefix(2).count == 1
-            else {
-                return nil
-            }
-            return key
-        }
-
         func section(for destination: MoveDestination) -> MenuBarSection.Name? {
             switch destination {
             case .leftOfItem(let target):
@@ -249,6 +244,43 @@ extension MenuBarItemManager {
 
     private func writeSavedSections() {
         Defaults.set(savedSections.mapValues(\.rawValue), forKey: .menuBarItemSections)
+    }
+
+    private func refreshSourceApplications(for layout: SectionLayout) async {
+        let ids = Set(Bridging.getWindowList(option: .menuBarItems))
+        sourceApplications = sourceApplications.filter { ids.contains($0.key) }
+        pendingUserSections = pendingUserSections.filter { ids.contains($0.key.windowID) }
+
+        let windows = layout.items.reduce(into: [CGWindowID: CGRect]()) { windows, item in
+            if item.needsSourceApplicationForSection, sourceApplications[item.windowID] == nil {
+                windows[item.windowID] = item.frame
+            }
+        }
+        guard !windows.isEmpty else { return }
+        let unresolved = Set(windows.keys)
+        guard unresolved != unresolvedSourceWindows || (lastSourceLookup?.timeIntervalSinceNow ?? 0) < -15 else {
+            return
+        }
+        unresolvedSourceWindows = unresolved
+        lastSourceLookup = .now
+        let sources = await MenuBarItemSourceApplication.find(for: windows)
+        sourceApplications.merge(sources) { current, _ in current }
+    }
+
+    private func preferenceKeys(in layout: SectionLayout) -> [MenuBarItemInfo: String] {
+        let keys = layout.items.compactMap { item -> (MenuBarItemInfo, String)? in
+            let source = sourceApplications[item.windowID]
+            if let key = item.sectionPreferenceKey(sourceBundleIdentifier: source?.bundleIdentifier) {
+                return (item.info, key)
+            }
+            return nil
+        }
+        let groups = Dictionary(grouping: keys, by: { $0.1 })
+        var uniqueKeys = [MenuBarItemInfo: String]()
+        for (info, key) in keys where groups[key]?.count == 1 {
+            uniqueKeys[info] = key
+        }
+        return uniqueKeys
     }
 
     private func publishCache(from layout: SectionLayout) {
@@ -298,6 +330,12 @@ extension MenuBarItemManager {
             itemCache.clear()
             return
         }
+        await refreshSourceApplications(for: layout)
+        // Accessibility queries run off the main thread, during which the layout can change.
+        guard !isMovingItem, nativeDragItem == nil, let refreshed = SectionLayout() else {
+            return
+        }
+        layout = refreshed
 
         let canRestore = appState?.menuBarManager.isMenuBarHiddenBySystemUserDefaults == false &&
             !MouseEvents.isButtonPressed() && movementModifiersAreReleased
@@ -316,16 +354,16 @@ extension MenuBarItemManager {
         }
 
         if canRestore {
+            let keys = preferenceKeys(in: layout)
             var hasNewPreferences = false
             for item in layout.items {
-                guard
-                    !tempShownItemContexts.contains(where: { $0.info == item.info }),
-                    let key = layout.uniquePreferenceKey(for: item),
-                    let section = layout.section(for: item)
-                else {
-                    continue
-                }
-                if savedSections[key] == nil {
+                guard let key = keys[item.info] else { continue }
+                if let section = pendingUserSections.removeValue(forKey: item.info) {
+                    savedSections[key] = section
+                    hasNewPreferences = true
+                } else if savedSections[key] == nil, let section =
+                    tempShownItemContexts.first(where: { $0.info == item.info })?.section ?? layout.section(for: item)
+                {
                     savedSections[key] = section
                     hasNewPreferences = true
                 }
@@ -343,7 +381,7 @@ extension MenuBarItemManager {
                 }
                 guard
                     !tempShownItemContexts.contains(where: { $0.info == item.info }),
-                    let key = layout.uniquePreferenceKey(for: item),
+                    let key = keys[item.info],
                     let section = savedSections[key],
                     let current = layout.items.first(matching: item.info),
                     let currentSection = layout.section(for: current),
@@ -367,9 +405,12 @@ extension MenuBarItemManager {
 
     private func recordUserSection(for item: MenuBarItem, section: MenuBarSection.Name, in layout: SectionLayout) {
         tempShownItemContexts.removeAll { $0.info == item.info }
-        if let key = layout.uniquePreferenceKey(for: item), savedSections[key] != section {
+        if let key = preferenceKeys(in: layout)[item.info] {
+            pendingUserSections.removeValue(forKey: item.info)
             savedSections[key] = section
             writeSavedSections()
+        } else {
+            pendingUserSections[item.info] = section
         }
         publishCache(from: layout)
     }
@@ -1419,9 +1460,10 @@ extension MenuBarItemManager {
 
                 await eventSleep(for: .milliseconds(250))
                 let itemFrame = getCurrentBounds(for: item)
+                let sourcePID = sourceApplications[item.windowID]?.processIdentifier
                 tempShownItemContexts[index].shownInterfaceWindow = WindowInfo.getOnScreenWindows().first { window in
                     guard !before.contains(window.windowID), window.windowID != item.windowID else { return false }
-                    if window.ownerPID == item.ownerPID { return true }
+                    if window.ownerPID == (sourcePID ?? item.ownerPID) { return true }
                     // On macOS 26 Control Center can host the icon while the app owns its menu.
                     guard #available(macOS 26.0, *), let itemFrame else { return false }
                     return window.layer == CGWindowLevelForKey(.popUpMenuWindow) &&
