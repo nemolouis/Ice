@@ -1,0 +1,26 @@
+name: Validate Ice upstream patches
+on:
+  push:
+    branches: [ci/validate-ice-upstream]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        branch:
+          - upstream/fix-blank-menu-bar-items
+          - upstream/restore-menu-bar-sections
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
+      - name: Build
+        run: |
+          xcodebuild -project Ice.xcodeproj -scheme Ice -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/ice-build" CODE_SIGNING_ALLOWED=NO \
+            ENABLE_HARDENED_RUNTIME=NO ONLY_ACTIVE_ARCH=YES ARCHS=arm64 build
