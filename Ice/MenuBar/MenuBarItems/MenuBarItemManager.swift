@@ -435,7 +435,21 @@ extension MenuBarItemManager {
             throw EventError(code: .couldNotComplete, item: item)
         }
 
-        try await slowMove(item: current, to: resolvedDestination)
+        let crossesSections = layout.section(for: current) != section
+        do {
+            try await slowMove(item: current, to: resolvedDestination, acceptingSection: crossesSections ? section : nil)
+        } catch let error as EventError where crossesSections && error.code == .otherTimeout {
+            // macOS can reject a drop next to an icon. Retry at the section divider.
+            guard
+                let updated = SectionLayout(),
+                let moved = updated.items.first(matching: item.info),
+                let dividerDestination = updated.destination(for: section),
+                getTargetItem(for: dividerDestination).info != getTargetItem(for: resolvedDestination).info
+            else {
+                throw error
+            }
+            try await slowMove(item: moved, to: dividerDestination, acceptingSection: section)
+        }
         guard
             let updated = SectionLayout(),
             let moved = updated.items.first(matching: item.info),
@@ -731,20 +745,37 @@ extension MenuBarItemManager {
     ///   - item: The item to check the position of.
     ///   - destination: The destination to compare the item's position against.
     private func itemHasCorrectPosition(item: MenuBarItem, for destination: MoveDestination) throws -> Bool {
-        guard let currentBounds = getCurrentBounds(for: item) else {
+        let target = getTargetItem(for: destination)
+        guard let itemBounds = getCurrentBounds(for: item) else {
             throw EventError(code: .invalidItem, item: item)
         }
-        switch destination {
-        case .leftOfItem(let targetItem):
-            guard let currentTargetBounds = getCurrentBounds(for: targetItem) else {
-                throw EventError(code: .invalidItem, item: targetItem)
+        guard let targetBounds = getCurrentBounds(for: target) else {
+            throw EventError(code: .invalidItem, item: target)
+        }
+        let (left, right) = switch destination {
+        case .leftOfItem: (itemBounds, targetBounds)
+        case .rightOfItem: (targetBounds, itemBounds)
+        }
+
+        let rowTop = max(left.minY, right.minY)
+        let rowBottom = min(left.maxY, right.maxY)
+        guard rowTop < rowBottom, left.midX < right.midX else {
+            return false
+        }
+        if left.maxX == right.minX {
+            return true
+        }
+
+        // macOS may leave a gap or overlap between neighboring item windows.
+        return !Bridging.getWindowList(option: [.menuBarItems, .activeSpace]).contains { windowID in
+            guard
+                windowID != item.windowID, windowID != target.windowID,
+                let bounds = Bridging.getWindowBounds(for: windowID)
+            else {
+                return false
             }
-            return currentBounds.maxX == currentTargetBounds.minX
-        case .rightOfItem(let targetItem):
-            guard let currentTargetBounds = getCurrentBounds(for: targetItem) else {
-                throw EventError(code: .invalidItem, item: targetItem)
-            }
-            return currentBounds.minX == currentTargetBounds.maxX
+            return bounds.minY < rowBottom && bounds.maxY > rowTop &&
+                bounds.midX > left.midX && bounds.midX < right.midX
         }
     }
 
@@ -1244,8 +1275,14 @@ extension MenuBarItemManager {
     /// - Parameters:
     ///   - item: A menu bar item to move.
     ///   - destination: A destination to move the menu bar item.
+    ///   - acceptingSection: An optional section to verify when moving between sections.
     ///   - timeout: Amount of time to wait before throwing an error.
-    func slowMove(item: MenuBarItem, to destination: MoveDestination, timeout: Duration = .seconds(1)) async throws {
+    func slowMove(
+        item: MenuBarItem,
+        to destination: MoveDestination,
+        acceptingSection: MenuBarSection.Name? = nil,
+        timeout: Duration = .seconds(1)
+    ) async throws {
         itemMoveCount += 1
         defer {
             itemMoveCount -= 1
@@ -1261,9 +1298,10 @@ extension MenuBarItemManager {
         let waitTask = Task(timeout: timeout) {
             while true {
                 try Task.checkCancellation()
-                if try await self.itemHasCorrectPosition(item: item, for: destination) {
+                if try await self.itemReachedDestination(item, destination: destination, acceptingSection: acceptingSection) {
                     return
                 }
+                try await Task.sleep(for: .milliseconds(25))
             }
         }
 
@@ -1272,6 +1310,20 @@ extension MenuBarItemManager {
         } catch is TaskTimeoutError {
             throw EventError(code: .otherTimeout, item: item)
         }
+    }
+
+    private func itemReachedDestination(
+        _ item: MenuBarItem,
+        destination: MoveDestination,
+        acceptingSection: MenuBarSection.Name?
+    ) throws -> Bool {
+        if let acceptingSection {
+            guard let layout = SectionLayout(), let current = layout.items.first(matching: item.info) else {
+                return false
+            }
+            return layout.section(for: current) == acceptingSection
+        }
+        return try itemHasCorrectPosition(item: item, for: destination)
     }
 }
 
