@@ -14,6 +14,15 @@ final class ControlItem {
         case iceIcon = "SItem"
         case hidden = "HItem"
         case alwaysHidden = "AHItem"
+
+        /// Legacy menu bar info for the control item with this identifier.
+        var legacyInfo: MenuBarItemLegacyInfo {
+            switch self {
+            case .iceIcon: .iceIcon
+            case .hidden: .hiddenControlItem
+            case .alwaysHidden: .alwaysHiddenControlItem
+            }
+        }
     }
 
     /// Possible hiding states for control items.
@@ -61,13 +70,13 @@ final class ControlItem {
         statusItem.button?.window
     }
 
-    /// The identifier of the control item's window.
-    var windowID: CGWindowID? {
-        guard let window else {
-            return nil
-        }
-        return CGWindowID(window.windowNumber)
-    }
+//    /// The identifier of the control item's window.
+//    var windowID: CGWindowID? {
+//        guard let window else {
+//            return nil
+//        }
+//        return CGWindowID(window.windowNumber)
+//    }
 
     /// A Boolean value that indicates whether the control item serves as
     /// a divider between sections.
@@ -103,26 +112,35 @@ final class ControlItem {
         self.identifier = identifier
         self.appState = appState
 
-        // This could break in a new macOS release, but we need this constraint in order to be
-        // able to hide the control item when the `ShowSectionDividers` setting is disabled. A
-        // previous implementation used the status item's `isVisible` property, which was more
-        // robust, but would completely remove the control item. With the current set of
-        // features, we need to be able to accurately retrieve the items for each section, so
-        // we need the control item to always be present to act as a delimiter. The new solution
-        // is to remove the constraint that prevents status items from having a length of zero,
-        // then resize the content view. FIXME: Find a replacement for this.
-        if
-            let button = statusItem.button,
-            let constraints = button.window?.contentView?.constraintsAffectingLayout(for: .horizontal),
-            let constraint = constraints.first(where: Predicates.controlItemConstraint(button: button))
-        {
-            assert(constraints.filter(Predicates.controlItemConstraint(button: button)).count == 1)
-            self.constraint = constraint
+        if let button = statusItem.button {
+            // This could break in a new macOS release, but we need this constraint in order to be
+            // able to hide the control item when the `ShowSectionDividers` setting is disabled. A
+            // previous implementation used the status item's `isVisible` property, which was more
+            // robust, but would completely remove the control item. With the current set of
+            // features, we need to be able to accurately retrieve the items for each section, so
+            // we need the control item to always be present to act as a delimiter. The new solution
+            // is to remove the constraint that prevents status items from having a length of zero,
+            // then resize the content view. FIXME: Find a replacement for this.
+            if
+                let constraints = button.window?.contentView?.constraintsAffectingLayout(for: .horizontal),
+                let constraint = constraints.first(where: Predicates.controlItemConstraint(button: button))
+            {
+                assert(constraints.filter(Predicates.controlItemConstraint(button: button)).count == 1)
+                self.constraint = constraint
+            } else {
+                self.constraint = nil
+            }
+
+            button.target = self
+            button.action = #selector(performAction)
         } else {
             self.constraint = nil
         }
 
-        configureStatusItem()
+        updateStatusItem(with: state)
+        Task {
+            configureCancellables()
+        }
     }
 
     /// Removes the status item without clearing its stored position.
@@ -227,43 +245,6 @@ final class ControlItem {
             .store(in: &c)
 
         if let appState {
-            appState.settingsManager.generalSettingsManager.$showIceIcon
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] showIceIcon in
-                    guard
-                        let self,
-                        !isSectionDivider
-                    else {
-                        return
-                    }
-                    if showIceIcon {
-                        addToMenuBar()
-                    } else {
-                        removeFromMenuBar()
-                    }
-                }
-                .store(in: &c)
-
-            appState.settingsManager.generalSettingsManager.$iceIcon
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    guard let self else {
-                        return
-                    }
-                    updateStatusItem(with: state)
-                }
-                .store(in: &c)
-
-            appState.settingsManager.generalSettingsManager.$customIceIconIsTemplate
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    guard let self else {
-                        return
-                    }
-                    updateStatusItem(with: state)
-                }
-                .store(in: &c)
-
             appState.settingsManager.generalSettingsManager.$useIceBar
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] useIceBar in
@@ -281,52 +262,78 @@ final class ControlItem {
                 }
                 .store(in: &c)
 
-            appState.settingsManager.advancedSettingsManager.$showSectionDividers
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] shouldShow in
-                    guard
-                        let self,
-                        isSectionDivider,
-                        state == .showItems
-                    else {
-                        return
+            if identifier == .iceIcon {
+                appState.settingsManager.generalSettingsManager.$showIceIcon
+                    .combineLatest(statusItem.publisher(for: \.isVisible))
+                    .removeDuplicates { $0 == $1 }
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] shouldShow, _ in
+                        guard let self else {
+                            return
+                        }
+                        if shouldShow {
+                            addToMenuBar()
+                        } else {
+                            removeFromMenuBar()
+                        }
                     }
-                    isVisible = shouldShow
-                }
-                .store(in: &c)
+                    .store(in: &c)
 
-            appState.settingsManager.advancedSettingsManager.$enableAlwaysHiddenSection
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] enable in
-                    guard
-                        let self,
-                        identifier == .alwaysHidden
-                    else {
-                        return
+                appState.settingsManager.generalSettingsManager.$iceIcon
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        guard let self else {
+                            return
+                        }
+                        updateStatusItem(with: state)
                     }
-                    if enable {
-                        addToMenuBar()
-                    } else {
-                        removeFromMenuBar()
+                    .store(in: &c)
+
+                appState.settingsManager.generalSettingsManager.$customIceIconIsTemplate
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        guard let self else {
+                            return
+                        }
+                        updateStatusItem(with: state)
                     }
-                }
-                .store(in: &c)
+                    .store(in: &c)
+            }
+
+            if identifier == .alwaysHidden {
+                appState.settingsManager.advancedSettingsManager.$enableAlwaysHiddenSection
+                    .combineLatest(statusItem.publisher(for: \.isVisible))
+                    .removeDuplicates { $0 == $1 }
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] shouldEnable, _ in
+                        guard let self else {
+                            return
+                        }
+                        if shouldEnable {
+                            addToMenuBar()
+                        } else {
+                            removeFromMenuBar()
+                        }
+                    }
+                    .store(in: &c)
+            }
+
+            if isSectionDivider {
+                appState.settingsManager.advancedSettingsManager.$showSectionDividers
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] shouldShow in
+                        guard let self else {
+                            return
+                        }
+                        if case .showItems = state {
+                            isVisible = shouldShow
+                        }
+                    }
+                    .store(in: &c)
+            }
         }
 
         cancellables = c
-    }
-
-    /// Sets the initial configuration for the status item.
-    private func configureStatusItem() {
-        defer {
-            configureCancellables()
-            updateStatusItem(with: state)
-        }
-        guard let button = statusItem.button else {
-            return
-        }
-        button.target = self
-        button.action = #selector(performAction)
     }
 
     /// Updates the appearance of the status item using the given hiding state.
@@ -403,10 +410,14 @@ final class ControlItem {
                 appState.settingsManager.advancedSettingsManager.canToggleAlwaysHiddenSection
             {
                 if let alwaysHiddenSection = appState.menuBarManager.section(withName: .alwaysHidden) {
-                    alwaysHiddenSection.toggle()
+                    Task {
+                        await alwaysHiddenSection.toggle()
+                    }
                 }
             } else {
-                section?.toggle()
+                Task {
+                    await section?.toggle()
+                }
             }
         case .rightMouseUp:
             statusItem.showMenu(createMenu(with: appState))
@@ -467,7 +478,7 @@ final class ControlItem {
                 keyEquivalent: ""
             )
             item.target = self
-            Self.sectionStorage.weakSet(section, for: item)
+            item.representedObject = section
             switch name {
             case .visible:
                 break
@@ -516,7 +527,12 @@ final class ControlItem {
 
     /// Toggles the menu bar section associated with the given menu item.
     @objc private func toggleMenuBarSection(for menuItem: NSMenuItem) {
-        Self.sectionStorage.value(for: menuItem)?.toggle()
+        guard let section = menuItem.representedObject as? MenuBarSection else {
+            return
+        }
+        Task {
+            await section.toggle()
+        }
     }
 
     /// Opens the menu bar search panel.
@@ -560,14 +576,6 @@ final class ControlItem {
         statusItem.isVisible = false
         StatusItemDefaults[.preferredPosition, autosaveName] = cached
     }
-}
-
-private extension ControlItem {
-    /// Storage for menu items that toggle a menu bar section.
-    ///
-    /// When one of these menu items is created, its section is stored here.
-    /// When its action is invoked, the section is retrieved from storage.
-    static let sectionStorage = ObjectStorage<MenuBarSection>()
 }
 
 // MARK: - Logger

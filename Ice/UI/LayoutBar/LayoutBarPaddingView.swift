@@ -101,12 +101,14 @@ final class LayoutBarPaddingView: NSView {
                 // need to find a target item
                 let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
                 let targetItem: MenuBarItem? = switch section.name {
-                case .visible: nil // visible section always has more than 1 item
-                case .hidden: items.first { $0.info == .hiddenControlItem }
-                case .alwaysHidden: items.first { $0.info == .alwaysHiddenControlItem }
+                case .visible: items.first { $0.legacyInfo == .hiddenControlItem }
+                case .hidden: items.first(matching: .hiddenControlItem)
+                case .alwaysHidden: items.first(matching: .alwaysHiddenControlItem)
                 }
                 if let targetItem {
-                    move(item: draggingSource.item, to: .leftOfItem(targetItem))
+                    let destination: MenuBarItemManager.MoveDestination = section.name == .visible
+                        ? .rightOfItem(targetItem) : .leftOfItem(targetItem)
+                    move(item: draggingSource.item, to: destination)
                 } else {
                     Logger.layoutBar.error("No target item for layout bar drag")
                 }
@@ -131,8 +133,7 @@ final class LayoutBarPaddingView: NSView {
         Task {
             try await Task.sleep(for: .milliseconds(25))
             do {
-                try await appState.itemManager.slowMove(item: item, to: destination)
-                appState.itemManager.removeTempShownItemFromCache(with: item.info)
+                try await appState.itemManager.moveUserItem(item, to: destination, in: section.name)
             } catch {
                 Logger.layoutBar.error("Error moving menu bar item: \(error)")
                 let alert = NSAlert(error: error)
