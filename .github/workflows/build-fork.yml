@@ -1,0 +1,35 @@
+name: Build Ice fork
+on:
+  push:
+    branches: [build/menu-bar-sections]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build Ice
+        run: |
+          xcodebuild -project Ice.xcodeproj -scheme Ice -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/ice-build" \
+            CODE_SIGNING_ALLOWED=NO ENABLE_HARDENED_RUNTIME=NO \
+            ONLY_ACTIVE_ARCH=YES ARCHS=arm64 CURRENT_PROJECT_VERSION=1119.1 \
+            MARKETING_VERSION=0.11.13-dev.1-section-fix build
+      - name: Sign and package
+        run: |
+          app="$RUNNER_TEMP/ice-build/Build/Products/Release/Ice.app"
+          /usr/libexec/PlistBuddy -c 'Delete SUFeedURL' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Add SUEnableAutomaticChecks bool false' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Add SUAllowsAutomaticUpdates bool false' "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" Ice-section-fix-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice-section-fix-arm64
+          path: Ice-section-fix-arm64.zip
+          if-no-files-found: error
