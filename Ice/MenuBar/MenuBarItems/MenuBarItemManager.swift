@@ -417,7 +417,8 @@ extension MenuBarItemManager {
 
     /// Moves an item from Menu Bar Layout and saves the section after the move succeeds.
     func moveUserItem(_ item: MenuBarItem, to destination: MoveDestination, in section: MenuBarSection.Name) async throws {
-        try await waitForItemsToStopMoving(timeout: .seconds(2))
+        try await beginItemOperation()
+        defer { itemMoveCount -= 1 }
         guard let layout = SectionLayout(), let current = layout.items.first(matching: item.info) else {
             throw EventError(code: .invalidItem, item: item)
         }
@@ -434,8 +435,6 @@ extension MenuBarItemManager {
             throw EventError(code: .couldNotComplete, item: item)
         }
 
-        itemMoveCount += 1
-        defer { itemMoveCount -= 1 }
         try await slowMove(item: current, to: resolvedDestination)
         guard
             let updated = SectionLayout(),
@@ -631,6 +630,13 @@ extension MenuBarItemManager {
                 try await Task.sleep(for: .milliseconds(10))
             }
         }
+    }
+
+    private func beginItemOperation() async throws {
+        while isMovingItem {
+            try await waitForItemsToStopMoving(timeout: .seconds(2))
+        }
+        itemMoveCount += 1
     }
 
     private func waitForIdleInput() async throws {
@@ -1403,16 +1409,16 @@ extension MenuBarItemManager {
     /// Opens the item's interface and preserves its section while a hidden icon is temporarily on screen.
     func tempShowItem(_ item: MenuBarItem, mouseButton: CGMouseButton) {
         Task {
+            guard let appState, let screen = NSScreen.main else { return }
             do {
-                try await waitForItemsToStopMoving(timeout: .seconds(2))
-                guard let appState, let screen = NSScreen.main else { return }
+                try await beginItemOperation()
                 let displayID = screen.displayID
 
-                itemMoveCount += 1
+                var rehideDelay: TimeInterval = 0.5
                 defer {
                     itemMoveCount -= 1
                     if !tempShownItemContexts.isEmpty {
-                        runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval)
+                        runTempShownItemTimer(for: rehideDelay)
                     }
                 }
 
@@ -1470,6 +1476,9 @@ extension MenuBarItemManager {
                         window.frame.minY >= itemFrame.minY &&
                         (window.frame.minX...window.frame.maxX).contains(itemFrame.midX)
                 }
+                if tempShownItemContexts[index].shownInterfaceWindow == nil {
+                    rehideDelay = appState.settingsManager.advancedSettingsManager.tempShowInterval
+                }
             } catch {
                 Logger.itemManager.error("Error opening menu bar item \(item.logString): \(error)")
             }
@@ -1520,6 +1529,13 @@ extension MenuBarItemManager {
                 guard let destination else { continue }
                 do {
                     try await slowMove(item: item, to: destination)
+                    guard
+                        let updated = SectionLayout(),
+                        let moved = updated.items.first(matching: item.info),
+                        updated.section(for: moved) == section
+                    else {
+                        continue
+                    }
                 } catch {
                     Logger.itemManager.error("Error returning \(item.logString) to its section: \(error)")
                     continue
