@@ -54,7 +54,12 @@ final class MenuBarItemImageCache: ObservableObject {
                 // Update when the average menu bar color or cached items change.
                 Publishers.Merge(
                     appState.menuBarManager.$averageColorInfo.removeDuplicates().mapToVoid(),
-                    appState.itemManager.$itemCache.removeDuplicates().mapToVoid()
+                    appState.itemManager.$itemCache
+                        .removeDuplicates()
+                        .handleEvents(receiveOutput: { [weak self] itemCache in
+                            self?.updateImages(for: itemCache)
+                        })
+                        .mapToVoid()
                 )
             )
             .throttle(for: 0.5, scheduler: DispatchQueue.main, latest: false)
@@ -189,6 +194,22 @@ final class MenuBarItemImageCache: ObservableObject {
         return images
     }
 
+    @MainActor
+    private func updateImages(
+        for itemCache: MenuBarItemManager.ItemCache,
+        adding newImages: [MenuBarItemInfo: CGImage] = [:]
+    ) {
+        let currentItemInfos = Set(itemCache.allItems.map(\.info))
+        var currentImages = images.filter { currentItemInfos.contains($0.key) }
+        // An item can disappear while its image is being captured.
+        let currentCaptures = newImages.filter { currentItemInfos.contains($0.key) }
+        guard currentImages.count != images.count || !currentCaptures.isEmpty else {
+            return
+        }
+        currentImages.merge(currentCaptures) { _, new in new }
+        images = currentImages
+    }
+
     /// Updates the cache for the given sections, without checking whether caching is necessary.
     func updateCacheWithoutChecks(sections: [MenuBarSection.Name]) async {
         guard
@@ -213,7 +234,7 @@ final class MenuBarItemImageCache: ObservableObject {
         }
 
         await MainActor.run { [newImages] in
-            images.merge(newImages) { (_, new) in new }
+            updateImages(for: appState.itemManager.itemCache, adding: newImages)
         }
 
         self.screen = screen
