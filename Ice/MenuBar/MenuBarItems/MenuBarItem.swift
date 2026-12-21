@@ -48,6 +48,19 @@ struct MenuBarItem {
         legacyInfo.canBeHidden
     }
 
+    /// An identity that survives recreation of the item's window.
+    var sectionPreferenceKey: String? {
+        guard
+            isMovable, canBeHidden,
+            !MenuBarItemLegacyInfo.controlItems.contains(legacyInfo),
+            legacyInfo.namespace != .null,
+            legacyInfo.namespace != .controlCenter || !legacyInfo.title.isEmpty
+        else {
+            return nil
+        }
+        return legacyInfo.stringValue
+    }
+
     /// The process identifier of the application that owns the item.
     var ownerPID: pid_t {
         window.ownerPID

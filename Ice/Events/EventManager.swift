@@ -15,6 +15,8 @@ final class EventManager {
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
 
+    private var didDragMenuBarItem = false
+
     // MARK: Monitors
 
     /// Monitor for mouse down events.
@@ -26,6 +28,10 @@ final class EventManager {
         }
         switch event.type {
         case .leftMouseDown:
+            didDragMenuBarItem = false
+            if event.modifierFlags.contains(.command), let point = event.cgEvent?.location {
+                appState.itemManager.beginNativeDrag(at: point)
+            }
             handleShowOnClick(appState: appState, screen: screen)
             handleSmartRehide(with: event, appState: appState, screen: screen)
         case .rightMouseDown:
@@ -313,6 +319,7 @@ extension EventManager {
 
     private func handleLeftMouseUp(appState: AppState) {
         appState.appearanceManager.setIsDraggingMenuBarItem(false)
+        appState.itemManager.endNativeDrag(didDrag: didDragMenuBarItem)
     }
 
     // MARK: Handle Left Mouse Dragged
@@ -326,6 +333,7 @@ extension EventManager {
         }
 
         // Notify each overlay panel that a menu bar item is being dragged.
+        didDragMenuBarItem = true
         appState.appearanceManager.setIsDraggingMenuBarItem(true)
 
         // Don't continue if the setting to show the sections is disabled.

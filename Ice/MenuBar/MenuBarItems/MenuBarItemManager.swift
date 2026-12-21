@@ -72,11 +72,9 @@ final class MenuBarItemManager: ObservableObject {
         /// The information associated with the item.
         let info: MenuBarItemInfo
 
-        /// The destination to return the item to.
+        let section: MenuBarSection.Name
         let returnDestination: MoveDestination
-
-        /// The window of the item's shown interface.
-        let shownInterfaceWindow: WindowInfo?
+        var shownInterfaceWindow: WindowInfo?
 
         /// A Boolean value that indicates whether the menu bar item's interface is showing.
         var isShowingInterface: Bool {
@@ -103,8 +101,16 @@ final class MenuBarItemManager: ObservableObject {
     /// Storage for internal observers.
     private var cancellables = Set<AnyCancellable>()
 
-    /// Cached window identifiers for the most recent items.
-    private var cachedItemWindowIDs = [CGWindowID]()
+    /// Saved sections outlive the item's window and the Ice process.
+    private var savedSections = (Defaults.dictionary(forKey: .menuBarItemSections) as? [String: String] ?? [:])
+        .compactMapValues(MenuBarSection.Name.init(rawValue:))
+
+    private var isUpdatingItemCache = false
+    private var movementModifiersAreReleased: Bool {
+        let modifiers: NSEvent.ModifierFlags = [.shift, .control, .option, .command, .function]
+        return NSEvent.modifierFlags.intersection(modifiers).isEmpty
+    }
+    private var nativeDragItem: (item: MenuBarItem, section: MenuBarSection.Name)?
 
     /// Context values for the current temporarily shown items.
     private var tempShownItemContexts = [TempShownItemContext]()
@@ -180,140 +186,258 @@ final class MenuBarItemManager: ObservableObject {
 // MARK: - Cache Items
 
 extension MenuBarItemManager {
-    /// Logs a warning that the given menu bar item was not added to the cache.
-    private func logNotCachedWarning(for item: MenuBarItem) {
-        Logger.itemManager.warning("\(item.logString) was not cached")
-    }
+    /// A snapshot of the physical menu bar. Temporary placements are handled separately.
+    private struct SectionLayout {
+        let hidden: MenuBarItem
+        let alwaysHidden: MenuBarItem?
+        let items: [MenuBarItem]
+        let predicates: Predicates<MenuBarItem>.SectionPredicates
 
-    /// Logs a reason for skipping the cache.
-    private func logSkippingCache(reason: String) {
-        Logger.itemManager.debug("Skipping menu bar item cache as \(reason)")
-    }
+        init?() {
+            let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
+            guard let hidden = items.first(matching: .hiddenControlItem) else {
+                return nil
+            }
+            let alwaysHidden = items.first(matching: .alwaysHiddenControlItem)
+            self.hidden = hidden
+            self.alwaysHidden = alwaysHidden
+            self.items = items.filter { $0.info != hidden.info && $0.info != alwaysHidden?.info }
+            self.predicates = Predicates.sectionPredicates(
+                hiddenControlItem: hidden,
+                alwaysHiddenControlItem: alwaysHidden
+            )
+        }
 
-    /// Caches the given menu bar items, without checking whether the control
-    /// items are in the correct order.
-    private func uncheckedCacheItems(
-        hiddenControlItem: MenuBarItem,
-        alwaysHiddenControlItem: MenuBarItem?,
-        otherItems: [MenuBarItem]
-    ) {
-        Logger.itemManager.debug("Caching menu bar items")
+        func section(for item: MenuBarItem) -> MenuBarSection.Name? {
+            if predicates.isInVisibleSection(item) { return .visible }
+            if predicates.isInHiddenSection(item) { return .hidden }
+            if predicates.isInAlwaysHiddenSection(item) { return .alwaysHidden }
+            return nil
+        }
 
-        let predicates = Predicates.sectionPredicates(
-            hiddenControlItem: hiddenControlItem,
-            alwaysHiddenControlItem: alwaysHiddenControlItem
-        )
-
-        var cache = ItemCache()
-        var tempShownItems = [(MenuBarItem, MoveDestination)]()
-
-        for item in otherItems {
-            if let context = tempShownItemContexts.first(where: { $0.info == item.info }) {
-                // Keep track of temporarily shown items and their return destinations separately.
-                // We want to cache them as if they were in their original locations. Once all other
-                // items are cached, use the return destinations to insert the items into the cache
-                // at the correct position.
-                tempShownItems.append((item, context.returnDestination))
-            } else if predicates.isInVisibleSection(item) {
-                cache[.visible].append(item)
-            } else if predicates.isInHiddenSection(item) {
-                cache[.hidden].append(item)
-            } else if predicates.isInAlwaysHiddenSection(item) {
-                cache[.alwaysHidden].append(item)
-            } else {
-                logNotCachedWarning(for: item)
+        func destination(for section: MenuBarSection.Name) -> MoveDestination? {
+            switch section {
+            case .visible: .rightOfItem(hidden)
+            case .hidden: .leftOfItem(hidden)
+            case .alwaysHidden: alwaysHidden.map { .leftOfItem($0) }
             }
         }
 
-        for (item, destination) in tempShownItems {
+        func uniquePreferenceKey(for item: MenuBarItem) -> String? {
+            guard
+                let key = item.sectionPreferenceKey,
+                items.lazy.filter({ $0.sectionPreferenceKey == key }).prefix(2).count == 1
+            else {
+                return nil
+            }
+            return key
+        }
+
+        func section(for destination: MoveDestination) -> MenuBarSection.Name? {
             switch destination {
-            case .leftOfItem(let targetItem):
-                switch targetItem.legacyInfo {
-                case .hiddenControlItem:
-                    cache[.hidden].append(item)
-                case .alwaysHiddenControlItem:
-                    cache[.alwaysHidden].append(item)
-                default:
-                    if
-                        let section = cache.section(for: targetItem),
-                        let index = cache[section].firstIndex(matching: targetItem.info)
-                    {
-                        let clampedIndex = index.clamped(to: cache[section].startIndex...cache[section].endIndex)
-                        cache[section].insert(item, at: clampedIndex)
-                    }
+            case .leftOfItem(let target):
+                if target.info == hidden.info { return .hidden }
+                if target.info == alwaysHidden?.info { return .alwaysHidden }
+                return items.first(matching: target.info).flatMap { section(for: $0) }
+            case .rightOfItem(let target):
+                if target.info == hidden.info { return .visible }
+                if target.info == alwaysHidden?.info { return .hidden }
+                return items.first(matching: target.info).flatMap { section(for: $0) }
+            }
+        }
+    }
+
+    private func writeSavedSections() {
+        Defaults.set(savedSections.mapValues(\.rawValue), forKey: .menuBarItemSections)
+    }
+
+    private func publishCache(from layout: SectionLayout) {
+        var cache = ItemCache()
+        for item in layout.items {
+            guard
+                !tempShownItemContexts.contains(where: { $0.info == item.info }),
+                let section = layout.section(for: item)
+            else {
+                continue
+            }
+            cache[section].append(item)
+        }
+
+        for context in tempShownItemContexts.reversed() {
+            guard let item = layout.items.first(matching: context.info) else {
+                continue
+            }
+            let section: MenuBarSection.Name = context.section == .alwaysHidden && layout.alwaysHidden == nil
+                ? .hidden : context.section
+            let target = getTargetItem(for: context.returnDestination)
+            if let index = cache[section].firstIndex(matching: target.info) {
+                switch context.returnDestination {
+                case .leftOfItem: cache[section].insert(item, at: index)
+                case .rightOfItem: cache[section].insert(item, at: index + 1)
                 }
-            case .rightOfItem(let targetItem):
-                switch targetItem.legacyInfo {
-                case .hiddenControlItem:
-                    cache[.visible].insert(item, at: 0)
-                case .alwaysHiddenControlItem:
-                    cache[.hidden].insert(item, at: 0)
-                default:
-                    if
-                        let section = cache.section(for: targetItem),
-                        let index = cache[section].firstIndex(matching: targetItem.info)
-                    {
-                        let clampedIndex = (index - 1).clamped(to: cache[section].startIndex...cache[section].endIndex)
-                        cache[section].insert(item, at: clampedIndex)
-                    }
-                }
+            } else {
+                cache[section].append(item)
             }
         }
 
-        itemCache = cache
+        if cache != itemCache {
+            itemCache = cache
+        }
     }
 
-    /// Caches the current menu bar items if needed, ensuring that the control
-    /// items are in the correct order.
+    /// Records initial placements and restores remembered sections without treating a system move as a user edit.
     func cacheItemsIfNeeded() async {
-        do {
-            try await waitForItemsToStopMoving(timeout: .seconds(1))
-        } catch is TaskTimeoutError {
-            logSkippingCache(reason: "an item is currently being moved")
+        guard !isUpdatingItemCache, !isMovingItem, nativeDragItem == nil else {
             return
-        } catch {
-            guard !itemHasRecentlyMoved else {
-                logSkippingCache(reason: "an item was recently moved")
+        }
+
+        isUpdatingItemCache = true
+        defer { isUpdatingItemCache = false }
+
+        guard var layout = SectionLayout() else {
+            itemCache.clear()
+            return
+        }
+
+        let canRestore = appState?.menuBarManager.isMenuBarHiddenBySystemUserDefaults == false &&
+            !MouseEvents.isButtonPressed() && movementModifiersAreReleased
+        if let alwaysHidden = layout.alwaysHidden, layout.hidden.frame.maxX <= alwaysHidden.frame.minX {
+            guard canRestore, !MouseEvents.lastMovementOccurred(within: .seconds(1)) else {
                 return
             }
-        }
-
-        let itemWindowIDs = Bridging.getWindowList(option: [.menuBarItems, .activeSpace])
-        if cachedItemWindowIDs == itemWindowIDs {
-            logSkippingCache(reason: "item windows have not changed")
-            return
-        } else {
-            cachedItemWindowIDs = itemWindowIDs
-        }
-
-        var items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
-
-        let hiddenControlItem = items.firstIndex(matching: .hiddenControlItem).map { items.remove(at: $0) }
-        let alwaysHiddenControlItem = items.firstIndex(matching: .alwaysHiddenControlItem).map { items.remove(at: $0) }
-
-        guard let hiddenControlItem else {
-            Logger.itemManager.warning("Missing control item for hidden section")
-            Logger.itemManager.debug("Clearing menu bar item cache")
-            itemCache.clear()
-            return
-        }
-
-        do {
-            if let alwaysHiddenControlItem {
-                try await enforceControlItemOrder(
-                    hiddenControlItem: hiddenControlItem,
-                    alwaysHiddenControlItem: alwaysHiddenControlItem
-                )
+            do {
+                try await slowMove(item: alwaysHidden, to: .leftOfItem(layout.hidden))
+            } catch {
+                Logger.itemManager.error("Error arranging section dividers: \(error)")
+                return
             }
-            uncheckedCacheItems(
-                hiddenControlItem: hiddenControlItem,
-                alwaysHiddenControlItem: alwaysHiddenControlItem,
-                otherItems: items
-            )
-        } catch {
-            Logger.itemManager.error("Error enforcing control item order: \(error)")
-            Logger.itemManager.debug("Clearing menu bar item cache")
-            itemCache.clear()
+            guard let updated = SectionLayout() else { return }
+            layout = updated
+        }
+
+        if canRestore {
+            var hasNewPreferences = false
+            for item in layout.items {
+                guard
+                    !tempShownItemContexts.contains(where: { $0.info == item.info }),
+                    let key = layout.uniquePreferenceKey(for: item),
+                    let section = layout.section(for: item)
+                else {
+                    continue
+                }
+                if savedSections[key] == nil {
+                    savedSections[key] = section
+                    hasNewPreferences = true
+                }
+            }
+            if hasNewPreferences {
+                writeSavedSections()
+            }
+
+            for item in layout.items {
+                guard
+                    !MouseEvents.isButtonPressed(), movementModifiersAreReleased,
+                    !MouseEvents.lastMovementOccurred(within: .milliseconds(250))
+                else {
+                    break
+                }
+                guard
+                    !tempShownItemContexts.contains(where: { $0.info == item.info }),
+                    let key = layout.uniquePreferenceKey(for: item),
+                    let section = savedSections[key],
+                    let current = layout.items.first(matching: item.info),
+                    let currentSection = layout.section(for: current),
+                    currentSection != section,
+                    let destination = layout.destination(for: section)
+                else {
+                    continue
+                }
+                do {
+                    try await slowMove(item: current, to: destination)
+                } catch {
+                    Logger.itemManager.error("Error restoring section for \(item.logString): \(error)")
+                }
+                guard let updated = SectionLayout() else { return }
+                layout = updated
+            }
+        }
+
+        publishCache(from: layout)
+    }
+
+    private func recordUserSection(for item: MenuBarItem, section: MenuBarSection.Name, in layout: SectionLayout) {
+        tempShownItemContexts.removeAll { $0.info == item.info }
+        if let key = layout.uniquePreferenceKey(for: item), savedSections[key] != section {
+            savedSections[key] = section
+            writeSavedSections()
+        }
+        publishCache(from: layout)
+    }
+
+    /// Moves an item from Menu Bar Layout and saves the section after the move succeeds.
+    func moveUserItem(_ item: MenuBarItem, to destination: MoveDestination, in section: MenuBarSection.Name) async throws {
+        try await waitForItemsToStopMoving(timeout: .seconds(2))
+        guard let layout = SectionLayout(), let current = layout.items.first(matching: item.info) else {
+            throw EventError(code: .invalidItem, item: item)
+        }
+        let target = getTargetItem(for: destination)
+        let resolvedDestination = if
+            !tempShownItemContexts.contains(where: { $0.info == target.info }),
+            layout.section(for: destination) == section
+        {
+            destination
+        } else {
+            layout.destination(for: section)
+        }
+        guard let resolvedDestination else {
+            throw EventError(code: .couldNotComplete, item: item)
+        }
+
+        itemMoveCount += 1
+        defer { itemMoveCount -= 1 }
+        try await slowMove(item: current, to: resolvedDestination)
+        guard
+            let updated = SectionLayout(),
+            let moved = updated.items.first(matching: item.info),
+            updated.section(for: moved) == section
+        else {
+            throw EventError(code: .couldNotComplete, item: item)
+        }
+        recordUserSection(for: moved, section: section, in: updated)
+    }
+
+    /// Captures the origin of a possible Command-drag in the real menu bar.
+    func beginNativeDrag(at point: CGPoint) {
+        guard
+            !isMovingItem,
+            let layout = SectionLayout(),
+            let item = layout.items.first(where: { $0.frame.contains(point) && $0.isMovable && $0.canBeHidden }),
+            let section = layout.section(for: item)
+        else {
+            return
+        }
+        nativeDragItem = (item, section)
+    }
+
+    func endNativeDrag(didDrag: Bool) {
+        guard let drag = nativeDragItem else {
+            return
+        }
+        nativeDragItem = nil
+        guard didDrag else { return }
+        itemMoveCount += 1
+        Task {
+            defer { itemMoveCount -= 1 }
+            await eventSleep(for: .milliseconds(150))
+            guard
+                let layout = SectionLayout(),
+                let item = layout.items.first(matching: drag.item.info),
+                let section = layout.section(for: item),
+                section != drag.section
+            else {
+                return
+            }
+            recordUserSection(for: item, section: section, in: layout)
         }
     }
 }
@@ -468,75 +592,17 @@ extension MenuBarItemManager {
         }
     }
 
-    /// Waits asynchronously for the mouse to stop moving.
-    ///
-    /// - Parameter timeout: Amount of time to wait before throwing an error.
-    private func waitForMouseToStopMoving(timeout: Duration? = nil) async throws {
-        let duration = Duration.milliseconds(100)
-        guard MouseEvents.lastMovementOccurred(within: duration) else {
-            return
-        }
-        try await waitWithTask(timeout: timeout) {
+    private func waitForIdleInput() async throws {
+        try await waitWithTask(timeout: .seconds(2)) { [weak self] in
+            guard let self else { return }
             while true {
                 try Task.checkCancellation()
-                if !MouseEvents.lastMovementOccurred(within: duration) {
-                    break
+                if await movementModifiersAreReleased,
+                   !MouseEvents.isButtonPressed(),
+                   !MouseEvents.lastMovementOccurred(within: .milliseconds(100)) {
+                    return
                 }
-                try await Task.sleep(for: duration)
-            }
-        }
-    }
-
-    /// Waits asynchronously until all mouse buttons are up.
-    ///
-    /// - Parameter timeout: Amount of time to wait before throwing an error.
-    private func waitForAllMouseButtonsUp(timeout: Duration? = nil) async throws {
-        guard MouseEvents.isButtonPressed() else {
-            return
-        }
-        try await waitWithTask(timeout: timeout) {
-            var cancellable: AnyCancellable?
-
-            await withCheckedContinuation { continuation in
-                let mask: NSEvent.EventTypeMask = [.leftMouseUp, .rightMouseUp, .otherMouseUp]
-                cancellable = RunLoopLocalEventMonitor.publisher(for: mask, mode: .eventTracking)
-                    .merge(with: UniversalEventMonitor.publisher(for: mask))
-                    .removeDuplicates()
-                    .combineLatest(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect())
-                    .sink { _ in
-                        if MouseEvents.isButtonPressed() {
-                            return
-                        }
-                        cancellable?.cancel()
-                        continuation.resume()
-                    }
-            }
-        }
-    }
-
-    /// Waits asynchronously until all modifier keys are up.
-    ///
-    /// - Parameter timeout: Amount of time to wait before throwing an error.
-    private func waitForAllModifierKeysUp(timeout: Duration? = nil) async throws {
-        if NSEvent.modifierFlags.isEmpty {
-            return
-        }
-        try await waitWithTask(timeout: timeout) {
-            var cancellable: AnyCancellable?
-
-            await withCheckedContinuation { continuation in
-                let mask: NSEvent.EventTypeMask = .flagsChanged
-                cancellable = RunLoopLocalEventMonitor.publisher(for: mask, mode: .eventTracking)
-                    .merge(with: UniversalEventMonitor.publisher(for: mask))
-                    .removeDuplicates()
-                    .combineLatest(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect())
-                    .sink { _ in
-                        guard NSEvent.modifierFlags.isEmpty else {
-                            return
-                        }
-                        cancellable?.cancel()
-                        continuation.resume()
-                    }
+                try await Task.sleep(for: .milliseconds(25))
             }
         }
     }
@@ -1073,18 +1139,7 @@ extension MenuBarItemManager {
         }
 
         do {
-            // FIXME: Running these checks sequentially like this is prone to error.
-            //
-            // For example, say the user is holding down a modifier key while moving
-            // their mouse - they release the modifier, continue moving their mouse,
-            // then press the modifier again. We would completely miss this, as the
-            // modifier check would already be finished. We'd have the same problem
-            // running the checks concurrently.
-            //
-            // We need a way to cooperatively restart each check as needed.
-            try await waitForAllModifierKeysUp()
-            try await waitForMouseToStopMoving()
-            try await waitForAllMouseButtonsUp()
+            try await waitForIdleInput()
         } catch {
             throw EventError(code: .couldNotComplete, item: item)
         }
@@ -1272,17 +1327,19 @@ extension MenuBarItemManager {
 // MARK: - Temporarily Show Items
 
 extension MenuBarItemManager {
-    /// Gets the destination to return the given item to after it is temporarily shown.
-    private func getReturnDestination(for item: MenuBarItem, in items: [MenuBarItem]) -> MoveDestination? {
-        let info = item.info
-        if let index = items.firstIndex(where: { $0.info == info }) {
-            if items.indices.contains(index + 1) {
-                return .leftOfItem(items[index + 1])
-            } else if items.indices.contains(index - 1) {
-                return .rightOfItem(items[index - 1])
-            }
+    private func getReturnDestination(for item: MenuBarItem, in layout: SectionLayout, section: MenuBarSection.Name)
+        -> MoveDestination?
+    {
+        guard let index = layout.items.firstIndex(matching: item.info) else {
+            return nil
         }
-        return nil
+        if let next = layout.items.dropFirst(index + 1).first, layout.section(for: next) == section {
+            return .leftOfItem(next)
+        }
+        if let previous = layout.items.prefix(index).last, layout.section(for: previous) == section {
+            return .rightOfItem(previous)
+        }
+        return layout.destination(for: section)
     }
 
     /// Schedules a timer for the given interval, attempting to rehide the current
@@ -1302,230 +1359,134 @@ extension MenuBarItemManager {
         }
     }
 
-    /// Temporarily shows the given item.
-    ///
-    /// The item is cached alongside a destination that it will be automatically returned
-    /// to. If `true` is passed to the `clickWhenFinished` parameter, the item is clicked
-    /// once movement is finished.
-    ///
-    /// - Parameters:
-    ///   - item: An item to show.
-    ///   - clickWhenFinished: A Boolean value that indicates whether the item should be
-    ///     clicked once movement is finished.
-    ///   - mouseButton: The mouse button of the click.
-    func tempShowItem(_ item: MenuBarItem, clickWhenFinished: Bool, mouseButton: CGMouseButton) {
-        guard let screen = NSScreen.main else {
-            return
-        }
-
-        let displayID = screen.displayID
-
-        if Bridging.isWindowOnDisplay(item.windowID, displayID) {
-            if clickWhenFinished {
-                Task {
-                    do {
-                        try await click(item: item, with: mouseButton)
-                    } catch {
-                        Logger.itemManager.error("ERROR: \(error)")
-                    }
-                }
-            }
-            return
-        }
-
-        guard
-            let appState,
-            let applicationMenuFrame = appState.menuBarManager.getApplicationMenuFrame(for: displayID)
-        else {
-            Logger.itemManager.warning("No application menu frame, so not showing \(item.logString)")
-            return
-        }
-
-        Logger.itemManager.info("Temporarily showing \(item.logString)")
-
-        var items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
-
-        guard let destination = getReturnDestination(for: item, in: items) else {
-            Logger.itemManager.warning("No return destination for \(item.logString)")
-            return
-        }
-
-        // Remove all items up to the hidden control item.
-        items.trimPrefix { $0.legacyInfo != .hiddenControlItem }
-        // Remove the hidden control item.
-        items.removeFirst()
-
-        // Remove all offscreen items.
-        if #available(macOS 26.0, *) {
-            // TODO: isOnScreen doesn't work properly as of macOS 26 Developer Beta 1. Remove this if/when it works again.
-            items.trimPrefix { !Bridging.isWindowOnDisplay($0.windowID, displayID) }
-        } else {
-            items.trimPrefix { !$0.isOnScreen }
-        }
-
-        let maxX = if let rightArea = screen.auxiliaryTopRightArea {
-            max(rightArea.minX + 20, applicationMenuFrame.maxX)
-        } else {
-            applicationMenuFrame.maxX
-        }
-
-        // Remove items until we have enough room to show this item.
-        items.trimPrefix { $0.frame.minX - item.frame.width <= maxX }
-
-        guard let targetItem = items.first else {
-            let alert = NSAlert()
-            alert.messageText = "Not enough room to show \"\(item.displayName)\""
-            alert.runModal()
-            return
-        }
-
-        let contextTask = Task {
-            try await slowMove(item: item, to: .leftOfItem(targetItem))
-            await eventSleep()
-
-            let context: TempShownItemContext
-
-            if #available(macOS 26.0, *) {
-                await eventSleep()
-                try await click(item: item, with: mouseButton)
-                await eventSleep()
-
-                // FIXME: Shown interface check is broken on macOS 26 (at least as of Developer Beta 1). Probably needs a significant rework.
-                context = TempShownItemContext(
-                    info: item.info,
-                    returnDestination: destination,
-                    shownInterfaceWindow: nil
-                )
-            } else {
-                if clickWhenFinished {
-                    let beforeWindows = WindowInfo.getOnScreenWindows()
-
-                    await eventSleep()
-                    try await click(item: item, with: mouseButton)
-                    await eventSleep(for: .milliseconds(100))
-
-                    let afterWindows = WindowInfo.getOnScreenWindows()
-
-                    let shownInterfaceWindow = afterWindows.first { afterWindow in
-                        afterWindow.ownerPID == item.ownerPID &&
-                        !beforeWindows.contains { beforeWindow in
-                            afterWindow.windowID == beforeWindow.windowID
-                        }
-                    }
-
-                    context = TempShownItemContext(
-                        info: item.info,
-                        returnDestination: destination,
-                        shownInterfaceWindow: shownInterfaceWindow
-                    )
-                } else {
-                    context = TempShownItemContext(
-                        info: item.info,
-                        returnDestination: destination,
-                        shownInterfaceWindow: nil
-                    )
-                }
-            }
-
-            return context
-        }
-
+    /// Opens the item's interface and preserves its section while a hidden icon is temporarily on screen.
+    func tempShowItem(_ item: MenuBarItem, mouseButton: CGMouseButton) {
         Task {
             do {
-                let context = try await contextTask.value
-                tempShownItemContexts.append(context)
-                runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval)
+                try await waitForItemsToStopMoving(timeout: .seconds(2))
+                guard let appState, let screen = NSScreen.main else { return }
+                let displayID = screen.displayID
+
+                itemMoveCount += 1
+                defer {
+                    itemMoveCount -= 1
+                    if !tempShownItemContexts.isEmpty {
+                        runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval)
+                    }
+                }
+
+                if !Bridging.isWindowOnDisplay(item.windowID, displayID) {
+                    guard
+                        let layout = SectionLayout(),
+                        let current = layout.items.first(matching: item.info),
+                        let section = layout.section(for: current),
+                        let returnDestination = getReturnDestination(for: current, in: layout, section: section),
+                        let applicationMenuFrame = appState.menuBarManager.getApplicationMenuFrame(for: displayID)
+                    else {
+                        return
+                    }
+
+                    let maxX = max(screen.auxiliaryTopRightArea.map { $0.minX + 20 } ?? 0, applicationMenuFrame.maxX)
+                    guard let target = layout.items.first(where: {
+                        $0.info != item.info &&
+                        layout.section(for: $0) == .visible &&
+                        $0.frame.minX - current.frame.width > maxX &&
+                        Bridging.isWindowOnDisplay($0.windowID, displayID)
+                    }) else {
+                        let alert = NSAlert()
+                        alert.messageText = "Not enough room to show \(item.displayName)"
+                        alert.runModal()
+                        return
+                    }
+
+                    // Keep the return context even if the drag or the click fails after moving the icon.
+                    if !tempShownItemContexts.contains(where: { $0.info == item.info }) {
+                        tempShownItemContexts.append(TempShownItemContext(
+                            info: item.info,
+                            section: section,
+                            returnDestination: returnDestination
+                        ))
+                    }
+                    try await slowMove(item: current, to: .leftOfItem(target))
+                    await eventSleep()
+                }
+
+                let before = Set(Bridging.getWindowList(option: .onScreen))
+                try await click(item: item, with: mouseButton)
+                guard let index = tempShownItemContexts.firstIndex(where: { $0.info == item.info }) else {
+                    return
+                }
+
+                await eventSleep(for: .milliseconds(250))
+                let itemFrame = getCurrentBounds(for: item)
+                tempShownItemContexts[index].shownInterfaceWindow = WindowInfo.getOnScreenWindows().first { window in
+                    guard !before.contains(window.windowID), window.windowID != item.windowID else { return false }
+                    if window.ownerPID == item.ownerPID { return true }
+                    // On macOS 26 Control Center can host the icon while the app owns its menu.
+                    guard #available(macOS 26.0, *), let itemFrame else { return false }
+                    return window.layer == CGWindowLevelForKey(.popUpMenuWindow) &&
+                        window.frame.minY >= itemFrame.minY &&
+                        (window.frame.minX...window.frame.maxX).contains(itemFrame.midX)
+                }
             } catch {
-                Logger.itemManager.error("ERROR: \(error)")
+                Logger.itemManager.error("Error opening menu bar item \(item.logString): \(error)")
             }
         }
     }
 
-    /// Rehides all temporarily shown items.
-    ///
-    /// If an item is currently showing its interface, this method waits for the
-    /// interface to close before hiding the items.
+    /// Returns each temporary icon once its menu is closed.
     func rehideTempShownItems() async {
-        itemMoveCount += 1
-        defer {
-            itemMoveCount -= 1
-        }
-
         guard !tempShownItemContexts.isEmpty else {
             return
         }
-
-        guard !MouseEvents.isButtonPressed() else {
-            Logger.itemManager.debug("Mouse button is down, so waiting to rehide")
-            runTempShownItemTimer(for: 3)
-            return
-        }
-        guard !tempShownItemContexts.contains(where: { $0.isShowingInterface }) else {
-            Logger.itemManager.debug("Menu bar item interface is shown, so waiting to rehide")
-            runTempShownItemTimer(for: 3)
+        guard
+            !isMovingItem, nativeDragItem == nil,
+            !MouseEvents.isButtonPressed(), movementModifiersAreReleased,
+            !tempShownItemContexts.contains(where: \.isShowingInterface)
+        else {
+            runTempShownItemTimer(for: 1)
             return
         }
 
-        Logger.itemManager.info("Rehiding temporarily shown items")
+        itemMoveCount += 1
+        defer {
+            itemMoveCount -= 1
+            if !tempShownItemContexts.isEmpty {
+                runTempShownItemTimer(for: 1)
+            }
+        }
 
-        var failedContexts = [TempShownItemContext]()
-
-        let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
-
-        while let context = tempShownItemContexts.popLast() {
-            guard let item = items.first(where: { $0.info == context.info }) else {
+        for context in tempShownItemContexts.reversed() {
+            guard let layout = SectionLayout() else { return }
+            guard let item = layout.items.first(matching: context.info) else {
+                tempShownItemContexts.removeAll { $0.info == context.info }
                 continue
             }
-            do {
-                try await slowMove(item: item, to: context.returnDestination)
-            } catch {
-                Logger.itemManager.error("Failed to rehide \(item.logString) (error: \(error))")
-                failedContexts.append(context)
+
+            let section: MenuBarSection.Name = context.section == .alwaysHidden && layout.alwaysHidden == nil
+                ? .hidden : context.section
+            if layout.section(for: item) != section {
+                let target = getTargetItem(for: context.returnDestination)
+                let destination = if
+                    layout.section(for: context.returnDestination) == section,
+                    !tempShownItemContexts.contains(where: { $0.info == target.info })
+                {
+                    context.returnDestination
+                } else {
+                    layout.destination(for: section)
+                }
+                guard let destination else { continue }
+                do {
+                    try await slowMove(item: item, to: destination)
+                } catch {
+                    Logger.itemManager.error("Error returning \(item.logString) to its section: \(error)")
+                    continue
+                }
             }
-            await eventSleep()
+            tempShownItemContexts.removeAll { $0.info == context.info }
         }
-
-        if failedContexts.isEmpty {
-            tempShownItemsTimer?.invalidate()
-            tempShownItemsTimer = nil
-        } else {
-            tempShownItemContexts = failedContexts
-            Logger.itemManager.warning("Some items failed to rehide")
-            runTempShownItemTimer(for: 3)
-        }
-    }
-
-    /// Removes a temporarily shown item from the cache.
-    ///
-    /// This ensures that the item will _not_ be returned to its previous location.
-    func removeTempShownItemFromCache(with info: MenuBarItemInfo) {
-        tempShownItemContexts.removeAll { $0.info == info }
-    }
-}
-
-// MARK: - Arrange Items
-
-extension MenuBarItemManager {
-    /// Enforces the order of the given control items, ensuring that the always-hidden
-    /// control item stays to the left of the hidden control item.
-    ///
-    /// - Parameters:
-    ///   - hiddenControlItem: A menu bar item that represents the control item for the
-    ///     hidden section.
-    ///   - alwaysHiddenControlItem: A menu bar item that represents the control item
-    ///     for the always-hidden section.
-    func enforceControlItemOrder(hiddenControlItem: MenuBarItem, alwaysHiddenControlItem: MenuBarItem) async throws {
-        guard !MouseEvents.isButtonPressed() else {
-            Logger.itemManager.debug("Mouse button is down, so will not enforce control item order")
-            return
-        }
-        guard !MouseEvents.lastMovementOccurred(within: .seconds(1)) else {
-            Logger.itemManager.debug("Mouse has recently moved, so will not enforce control item order")
-            return
-        }
-        if hiddenControlItem.frame.maxX <= alwaysHiddenControlItem.frame.minX {
-            Logger.itemManager.info("Arranging menu bar items")
-            try await slowMove(item: alwaysHiddenControlItem, to: .leftOfItem(hiddenControlItem))
+        if let layout = SectionLayout() {
+            publishCache(from: layout)
         }
     }
 }
