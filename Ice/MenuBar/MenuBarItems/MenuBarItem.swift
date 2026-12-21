@@ -48,15 +48,26 @@ struct MenuBarItem {
         legacyInfo.canBeHidden
     }
 
+    var needsSourceApplicationForSection: Bool {
+        if #available(macOS 26.0, *), legacyInfo.namespace == .controlCenter {
+            return legacyInfo.title.isEmpty || legacyInfo.title.hasPrefix("Item-")
+        }
+        return false
+    }
+
     /// An identity that survives recreation of the item's window.
-    var sectionPreferenceKey: String? {
+    func sectionPreferenceKey(sourceBundleIdentifier: String?) -> String? {
         guard
             isMovable, canBeHidden,
             !MenuBarItemLegacyInfo.controlItems.contains(legacyInfo),
             legacyInfo.namespace != .null,
-            legacyInfo.namespace != .controlCenter || !legacyInfo.title.isEmpty
+            legacyInfo.title != "System Status Item Clone"
         else {
             return nil
+        }
+        if needsSourceApplicationForSection {
+            guard let sourceBundleIdentifier else { return nil }
+            return MenuBarItemLegacyInfo(namespace: .init(sourceBundleIdentifier), title: legacyInfo.title).stringValue
         }
         return legacyInfo.stringValue
     }
