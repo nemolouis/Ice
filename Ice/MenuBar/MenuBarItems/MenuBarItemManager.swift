@@ -72,11 +72,12 @@ final class MenuBarItemManager: ObservableObject {
         /// The information associated with the item.
         let info: MenuBarItemInfo
 
-        /// The destination to return the item to.
+        /// The original destination and section of the item.
         let returnDestination: MoveDestination
+        let returnSection: MenuBarSection.Name
 
         /// The window of the item's shown interface.
-        let shownInterfaceWindow: WindowInfo?
+        var shownInterfaceWindow: WindowInfo?
 
         /// A Boolean value that indicates whether the menu bar item's interface is showing.
         var isShowingInterface: Bool {
@@ -303,14 +304,15 @@ extension MenuBarItemManager {
 
         for context in tempShownItemContexts {
             guard
-                let item = layout.items.first(matching: context.info),
-                let section = layout.section(for: context.returnDestination)
+                let item = layout.items.first(matching: context.info)
             else {
                 continue
             }
+            let section = context.returnSection
             let target = getTargetItem(for: context.returnDestination)
             let index = cache[section].firstIndex(matching: target.info)
-            guard index != nil || target.info == layout.hidden.info || target.info == layout.alwaysHidden?.info else {
+            if layout.section(for: context.returnDestination) != section {
+                cache[section].append(item)
                 continue
             }
             switch context.returnDestination {
@@ -1528,7 +1530,12 @@ extension MenuBarItemManager {
 
         var items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
 
-        guard let destination = getReturnDestination(for: item, in: items) else {
+        guard
+            let layout = SectionLayout(),
+            let current = layout.items.first(matching: item.info),
+            let section = layout.section(for: current),
+            let destination = getReturnDestination(for: current, in: items)
+        else {
             Logger.itemManager.warning("No return destination for \(item.logString)")
             return
         }
@@ -1562,64 +1569,40 @@ extension MenuBarItemManager {
             return
         }
 
-        let contextTask = Task {
-            try await slowMove(item: item, to: .leftOfItem(targetItem))
-            await eventSleep()
-
-            let context: TempShownItemContext
-
-            if #available(macOS 26.0, *) {
-                await eventSleep()
-                try await click(item: item, with: mouseButton)
-                await eventSleep()
-
-                // FIXME: Shown interface check is broken on macOS 26 (at least as of Developer Beta 1). Probably needs a significant rework.
-                context = TempShownItemContext(
-                    info: item.info,
-                    returnDestination: destination,
-                    shownInterfaceWindow: nil
-                )
-            } else {
-                if clickWhenFinished {
-                    let beforeWindows = WindowInfo.getOnScreenWindows()
-
-                    await eventSleep()
-                    try await click(item: item, with: mouseButton)
-                    await eventSleep(for: .milliseconds(100))
-
-                    let afterWindows = WindowInfo.getOnScreenWindows()
-
-                    let shownInterfaceWindow = afterWindows.first { afterWindow in
-                        afterWindow.ownerPID == item.ownerPID &&
-                        !beforeWindows.contains { beforeWindow in
-                            afterWindow.windowID == beforeWindow.windowID
-                        }
-                    }
-
-                    context = TempShownItemContext(
-                        info: item.info,
-                        returnDestination: destination,
-                        shownInterfaceWindow: shownInterfaceWindow
-                    )
-                } else {
-                    context = TempShownItemContext(
-                        info: item.info,
-                        returnDestination: destination,
-                        shownInterfaceWindow: nil
-                    )
-                }
-            }
-
-            return context
-        }
-
         Task {
             do {
-                let context = try await contextTask.value
-                tempShownItemContexts.append(context)
-                runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval)
+                try await beginItemOperation()
+                defer { itemMoveCount -= 1 }
+
+                if !tempShownItemContexts.contains(where: { $0.info == item.info }) {
+                    tempShownItemContexts.append(TempShownItemContext(
+                        info: item.info,
+                        returnDestination: destination,
+                        returnSection: section,
+                        shownInterfaceWindow: nil
+                    ))
+                }
+                // Keep the return scheduled even if the move or synthetic click reports an error.
+                defer { runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval) }
+
+                try await slowMove(item: current, to: .leftOfItem(targetItem), acceptingSection: .visible)
+                guard clickWhenFinished else { return }
+                await eventSleep(for: .milliseconds(40))
+                if #available(macOS 26.0, *) {
+                    // Status icons are hosted by Control Center. Use the original timed return.
+                    try await click(item: current, with: mouseButton)
+                } else {
+                    let before = Set(WindowInfo.getOnScreenWindows().map(\.windowID))
+                    try await click(item: current, with: mouseButton)
+                    await eventSleep(for: .milliseconds(100))
+                    if let index = tempShownItemContexts.firstIndex(where: { $0.info == item.info }) {
+                        tempShownItemContexts[index].shownInterfaceWindow = WindowInfo.getOnScreenWindows().first {
+                            $0.ownerPID == current.ownerPID && !before.contains($0.windowID)
+                        }
+                    }
+                }
             } catch {
-                Logger.itemManager.error("ERROR: \(error)")
+                Logger.itemManager.error("Error opening menu bar item: \(error)")
             }
         }
     }
@@ -1629,16 +1612,8 @@ extension MenuBarItemManager {
     /// If an item is currently showing its interface, this method waits for the
     /// interface to close before hiding the items.
     func rehideTempShownItems() async {
-        itemMoveCount += 1
-        defer {
-            itemMoveCount -= 1
-        }
-
-        guard !tempShownItemContexts.isEmpty else {
-            return
-        }
-
-        guard !MouseEvents.isButtonPressed() else {
+        guard !tempShownItemContexts.isEmpty else { return }
+        guard !isMovingItem, nativeDragItem == nil, !MouseEvents.isButtonPressed() else {
             Logger.itemManager.debug("Mouse button is down, so waiting to rehide")
             runTempShownItemTimer(for: 3)
             return
@@ -1649,18 +1624,33 @@ extension MenuBarItemManager {
             return
         }
 
-        Logger.itemManager.info("Rehiding temporarily shown items")
+        itemMoveCount += 1
+        defer { itemMoveCount -= 1 }
 
+        Logger.itemManager.info("Rehiding temporarily shown items")
         var failedContexts = [TempShownItemContext]()
 
-        let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
-
         while let context = tempShownItemContexts.popLast() {
-            guard let item = items.first(where: { $0.info == context.info }) else {
+            guard let layout = SectionLayout() else {
+                failedContexts.append(context)
+                continue
+            }
+            guard let item = layout.items.first(matching: context.info) else {
+                continue
+            }
+
+            let section: MenuBarSection.Name = context.returnSection == .alwaysHidden && layout.alwaysHidden == nil
+                ? .hidden : context.returnSection
+            if layout.section(for: item) == section { continue }
+
+            let destination = layout.section(for: context.returnDestination) == section
+                ? context.returnDestination : layout.destination(for: section)
+            guard let destination else {
+                failedContexts.append(context)
                 continue
             }
             do {
-                try await slowMove(item: item, to: context.returnDestination)
+                try await slowMove(item: item, to: destination, acceptingSection: section)
             } catch {
                 Logger.itemManager.error("Failed to rehide \(item.logString) (error: \(error))")
                 failedContexts.append(context)
@@ -1676,8 +1666,10 @@ extension MenuBarItemManager {
             Logger.itemManager.warning("Some items failed to rehide")
             runTempShownItemTimer(for: 3)
         }
+        if let layout = SectionLayout() {
+            publishCache(from: layout)
+        }
     }
-
 }
 
 // MARK: - Menu Bar Item Event Helper Types
