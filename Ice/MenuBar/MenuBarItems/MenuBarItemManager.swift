@@ -72,9 +72,11 @@ final class MenuBarItemManager: ObservableObject {
         /// The information associated with the item.
         let info: MenuBarItemInfo
 
-        let section: MenuBarSection.Name
+        /// The destination to return the item to.
         let returnDestination: MoveDestination
-        var shownInterfaceWindow: WindowInfo?
+
+        /// The window of the item's shown interface.
+        let shownInterfaceWindow: WindowInfo?
 
         /// A Boolean value that indicates whether the menu bar item's interface is showing.
         var isShowingInterface: Bool {
@@ -109,6 +111,9 @@ final class MenuBarItemManager: ObservableObject {
     private var unresolvedSourceWindows = Set<CGWindowID>()
     private var lastSourceLookup: Date?
     private var pendingUserSections = [MenuBarItemInfo: MenuBarSection.Name]()
+
+    /// Once a window is restored, leave its existing lifetime to normal menu bar behavior.
+    private var checkedSectionWindows = [String: CGWindowID]()
 
     private var isUpdatingItemCache = false
     private var movementModifiersAreReleased: Bool {
@@ -250,6 +255,7 @@ extension MenuBarItemManager {
         let ids = Set(Bridging.getWindowList(option: .menuBarItems))
         sourceApplications = sourceApplications.filter { ids.contains($0.key) }
         pendingUserSections = pendingUserSections.filter { ids.contains($0.key.windowID) }
+        checkedSectionWindows = checkedSectionWindows.filter { ids.contains($0.value) }
 
         let windows = layout.items.reduce(into: [CGWindowID: CGRect]()) { windows, item in
             if item.needsSourceApplicationForSection, sourceApplications[item.windowID] == nil {
@@ -295,20 +301,23 @@ extension MenuBarItemManager {
             cache[section].append(item)
         }
 
-        for context in tempShownItemContexts.reversed() {
-            guard let item = layout.items.first(matching: context.info) else {
+        for context in tempShownItemContexts {
+            guard
+                let item = layout.items.first(matching: context.info),
+                let section = layout.section(for: context.returnDestination)
+            else {
                 continue
             }
-            let section: MenuBarSection.Name = context.section == .alwaysHidden && layout.alwaysHidden == nil
-                ? .hidden : context.section
             let target = getTargetItem(for: context.returnDestination)
-            if let index = cache[section].firstIndex(matching: target.info) {
-                switch context.returnDestination {
-                case .leftOfItem: cache[section].insert(item, at: index)
-                case .rightOfItem: cache[section].insert(item, at: index + 1)
-                }
-            } else {
-                cache[section].append(item)
+            let index = cache[section].firstIndex(matching: target.info)
+            guard index != nil || target.info == layout.hidden.info || target.info == layout.alwaysHidden?.info else {
+                continue
+            }
+            switch context.returnDestination {
+            case .leftOfItem:
+                cache[section].insert(item, at: index ?? cache[section].endIndex)
+            case .rightOfItem:
+                cache[section].insert(item, at: index.map { $0 + 1 } ?? cache[section].startIndex)
             }
         }
 
@@ -370,9 +379,11 @@ extension MenuBarItemManager {
                 guard let key = keys[item.info] else { continue }
                 if let section = pendingUserSections.removeValue(forKey: item.info) {
                     savedSections[key] = section
+                    checkedSectionWindows[key] = item.windowID
                     hasNewPreferences = true
-                } else if savedSections[key] == nil, let section =
-                    tempShownItemContexts.first(where: { $0.info == item.info })?.section ?? layout.section(for: item)
+                } else if savedSections[key] == nil,
+                          !tempShownItemContexts.contains(where: { $0.info == item.info }),
+                          let section = layout.section(for: item)
                 {
                     savedSections[key] = section
                     hasNewPreferences = true
@@ -392,21 +403,28 @@ extension MenuBarItemManager {
                 guard
                     !tempShownItemContexts.contains(where: { $0.info == item.info }),
                     let key = keys[item.info],
+                    checkedSectionWindows[key] != item.windowID,
                     let section = savedSections[key],
                     let current = layout.items.first(matching: item.info),
-                    let currentSection = layout.section(for: current),
-                    currentSection != section,
-                    let destination = layout.destination(for: section)
+                    let currentSection = layout.section(for: current)
                 else {
                     continue
                 }
+                if currentSection == section {
+                    checkedSectionWindows[key] = item.windowID
+                    continue
+                }
+                guard let destination = layout.destination(for: section) else { continue }
                 do {
-                    try await slowMove(item: current, to: destination)
+                    try await slowMove(item: current, to: destination, acceptingSection: section)
                 } catch {
                     Logger.itemManager.error("Error restoring section for \(item.logString): \(error)")
                 }
                 guard let updated = SectionLayout() else { return }
                 layout = updated
+                if let moved = layout.items.first(matching: item.info), layout.section(for: moved) == section {
+                    checkedSectionWindows[key] = item.windowID
+                }
             }
         }
 
@@ -418,6 +436,7 @@ extension MenuBarItemManager {
         if let key = preferenceKeys(in: layout)[item.info] {
             pendingUserSections.removeValue(forKey: item.info)
             savedSections[key] = section
+            checkedSectionWindows[key] = item.windowID
             writeSavedSections()
         } else {
             pendingUserSections[item.info] = section
@@ -1436,19 +1455,17 @@ extension MenuBarItemManager {
 // MARK: - Temporarily Show Items
 
 extension MenuBarItemManager {
-    private func getReturnDestination(for item: MenuBarItem, in layout: SectionLayout, section: MenuBarSection.Name)
-        -> MoveDestination?
-    {
-        guard let index = layout.items.firstIndex(matching: item.info) else {
-            return nil
+    /// Gets the destination to return the given item to after it is temporarily shown.
+    private func getReturnDestination(for item: MenuBarItem, in items: [MenuBarItem]) -> MoveDestination? {
+        let info = item.info
+        if let index = items.firstIndex(where: { $0.info == info }) {
+            if items.indices.contains(index + 1) {
+                return .leftOfItem(items[index + 1])
+            } else if items.indices.contains(index - 1) {
+                return .rightOfItem(items[index - 1])
+            }
         }
-        if let next = layout.items.dropFirst(index + 1).first, layout.section(for: next) == section {
-            return .leftOfItem(next)
-        }
-        if let previous = layout.items.prefix(index).last, layout.section(for: previous) == section {
-            return .rightOfItem(previous)
-        }
-        return layout.destination(for: section)
+        return nil
     }
 
     /// Schedules a timer for the given interval, attempting to rehide the current
@@ -1468,147 +1485,199 @@ extension MenuBarItemManager {
         }
     }
 
-    /// Opens the item's interface and preserves its section while a hidden icon is temporarily on screen.
-    func tempShowItem(_ item: MenuBarItem, mouseButton: CGMouseButton) {
-        Task {
-            guard let appState, let screen = NSScreen.main else { return }
-            do {
-                try await beginItemOperation()
-                let displayID = screen.displayID
+    /// Temporarily shows the given item.
+    ///
+    /// The item is cached alongside a destination that it will be automatically returned
+    /// to. If `true` is passed to the `clickWhenFinished` parameter, the item is clicked
+    /// once movement is finished.
+    ///
+    /// - Parameters:
+    ///   - item: An item to show.
+    ///   - clickWhenFinished: A Boolean value that indicates whether the item should be
+    ///     clicked once movement is finished.
+    ///   - mouseButton: The mouse button of the click.
+    func tempShowItem(_ item: MenuBarItem, clickWhenFinished: Bool, mouseButton: CGMouseButton) {
+        guard let screen = NSScreen.main else {
+            return
+        }
 
-                var rehideDelay: TimeInterval = 0.5
-                defer {
-                    itemMoveCount -= 1
-                    if !tempShownItemContexts.isEmpty {
-                        runTempShownItemTimer(for: rehideDelay)
+        let displayID = screen.displayID
+
+        if Bridging.isWindowOnDisplay(item.windowID, displayID) {
+            if clickWhenFinished {
+                Task {
+                    do {
+                        try await click(item: item, with: mouseButton)
+                    } catch {
+                        Logger.itemManager.error("ERROR: \(error)")
                     }
                 }
+            }
+            return
+        }
 
-                if !Bridging.isWindowOnDisplay(item.windowID, displayID) {
-                    guard
-                        let layout = SectionLayout(),
-                        let current = layout.items.first(matching: item.info),
-                        let section = layout.section(for: current),
-                        let returnDestination = getReturnDestination(for: current, in: layout, section: section),
-                        let applicationMenuFrame = appState.menuBarManager.getApplicationMenuFrame(for: displayID)
-                    else {
-                        return
-                    }
+        guard
+            let appState,
+            let applicationMenuFrame = appState.menuBarManager.getApplicationMenuFrame(for: displayID)
+        else {
+            Logger.itemManager.warning("No application menu frame, so not showing \(item.logString)")
+            return
+        }
 
-                    let maxX = max(screen.auxiliaryTopRightArea.map { $0.minX + 20 } ?? 0, applicationMenuFrame.maxX)
-                    guard let target = layout.items.first(where: {
-                        $0.info != item.info &&
-                        layout.section(for: $0) == .visible &&
-                        $0.frame.minX - current.frame.width > maxX &&
-                        Bridging.isWindowOnDisplay($0.windowID, displayID)
-                    }) else {
-                        let alert = NSAlert()
-                        alert.messageText = "Not enough room to show \(item.displayName)"
-                        alert.runModal()
-                        return
-                    }
+        Logger.itemManager.info("Temporarily showing \(item.logString)")
 
-                    // Keep the return context even if the drag or the click fails after moving the icon.
-                    if !tempShownItemContexts.contains(where: { $0.info == item.info }) {
-                        tempShownItemContexts.append(TempShownItemContext(
-                            info: item.info,
-                            section: section,
-                            returnDestination: returnDestination
-                        ))
-                    }
-                    try await slowMove(item: current, to: .leftOfItem(target))
-                    await eventSleep()
-                }
+        var items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
 
-                let before = Set(Bridging.getWindowList(option: .onScreen))
+        guard let destination = getReturnDestination(for: item, in: items) else {
+            Logger.itemManager.warning("No return destination for \(item.logString)")
+            return
+        }
+
+        guard let divider = items.firstIndex(matching: .hiddenControlItem) else {
+            return
+        }
+        items.removeSubrange(...divider)
+
+        // Remove all offscreen items.
+        if #available(macOS 26.0, *) {
+            // TODO: isOnScreen doesn't work properly as of macOS 26 Developer Beta 1. Remove this if/when it works again.
+            items.trimPrefix { !Bridging.isWindowOnDisplay($0.windowID, displayID) }
+        } else {
+            items.trimPrefix { !$0.isOnScreen }
+        }
+
+        let maxX = if let rightArea = screen.auxiliaryTopRightArea {
+            max(rightArea.minX + 20, applicationMenuFrame.maxX)
+        } else {
+            applicationMenuFrame.maxX
+        }
+
+        // Remove items until we have enough room to show this item.
+        items.trimPrefix { $0.frame.minX - item.frame.width <= maxX }
+
+        guard let targetItem = items.first else {
+            let alert = NSAlert()
+            alert.messageText = "Not enough room to show \"\(item.displayName)\""
+            alert.runModal()
+            return
+        }
+
+        let contextTask = Task {
+            try await slowMove(item: item, to: .leftOfItem(targetItem))
+            await eventSleep()
+
+            let context: TempShownItemContext
+
+            if #available(macOS 26.0, *) {
+                await eventSleep()
                 try await click(item: item, with: mouseButton)
-                guard let index = tempShownItemContexts.firstIndex(where: { $0.info == item.info }) else {
-                    return
-                }
+                await eventSleep()
 
-                await eventSleep(for: .milliseconds(250))
-                let itemFrame = getCurrentBounds(for: item)
-                let sourcePID = sourceApplications[item.windowID]?.processIdentifier
-                tempShownItemContexts[index].shownInterfaceWindow = WindowInfo.getOnScreenWindows().first { window in
-                    guard !before.contains(window.windowID), window.windowID != item.windowID else { return false }
-                    if window.ownerPID == (sourcePID ?? item.ownerPID) { return true }
-                    // On macOS 26 Control Center can host the icon while the app owns its menu.
-                    guard #available(macOS 26.0, *), let itemFrame else { return false }
-                    return window.layer == CGWindowLevelForKey(.popUpMenuWindow) &&
-                        window.frame.minY >= itemFrame.minY &&
-                        (window.frame.minX...window.frame.maxX).contains(itemFrame.midX)
+                // FIXME: Shown interface check is broken on macOS 26 (at least as of Developer Beta 1). Probably needs a significant rework.
+                context = TempShownItemContext(
+                    info: item.info,
+                    returnDestination: destination,
+                    shownInterfaceWindow: nil
+                )
+            } else {
+                if clickWhenFinished {
+                    let beforeWindows = WindowInfo.getOnScreenWindows()
+
+                    await eventSleep()
+                    try await click(item: item, with: mouseButton)
+                    await eventSleep(for: .milliseconds(100))
+
+                    let afterWindows = WindowInfo.getOnScreenWindows()
+
+                    let shownInterfaceWindow = afterWindows.first { afterWindow in
+                        afterWindow.ownerPID == item.ownerPID &&
+                        !beforeWindows.contains { beforeWindow in
+                            afterWindow.windowID == beforeWindow.windowID
+                        }
+                    }
+
+                    context = TempShownItemContext(
+                        info: item.info,
+                        returnDestination: destination,
+                        shownInterfaceWindow: shownInterfaceWindow
+                    )
+                } else {
+                    context = TempShownItemContext(
+                        info: item.info,
+                        returnDestination: destination,
+                        shownInterfaceWindow: nil
+                    )
                 }
-                if tempShownItemContexts[index].shownInterfaceWindow == nil {
-                    rehideDelay = appState.settingsManager.advancedSettingsManager.tempShowInterval
-                }
+            }
+
+            return context
+        }
+
+        Task {
+            do {
+                let context = try await contextTask.value
+                tempShownItemContexts.append(context)
+                runTempShownItemTimer(for: appState.settingsManager.advancedSettingsManager.tempShowInterval)
             } catch {
-                Logger.itemManager.error("Error opening menu bar item \(item.logString): \(error)")
+                Logger.itemManager.error("ERROR: \(error)")
             }
         }
     }
 
-    /// Returns each temporary icon once its menu is closed.
+    /// Rehides all temporarily shown items.
+    ///
+    /// If an item is currently showing its interface, this method waits for the
+    /// interface to close before hiding the items.
     func rehideTempShownItems() async {
-        guard !tempShownItemContexts.isEmpty else {
-            return
-        }
-        guard
-            !isMovingItem, nativeDragItem == nil,
-            !MouseEvents.isButtonPressed(), movementModifiersAreReleased,
-            !tempShownItemContexts.contains(where: \.isShowingInterface)
-        else {
-            runTempShownItemTimer(for: 1)
-            return
-        }
-
         itemMoveCount += 1
         defer {
             itemMoveCount -= 1
-            if !tempShownItemContexts.isEmpty {
-                runTempShownItemTimer(for: 1)
-            }
         }
 
-        for context in tempShownItemContexts.reversed() {
-            guard let layout = SectionLayout() else { return }
-            guard let item = layout.items.first(matching: context.info) else {
-                tempShownItemContexts.removeAll { $0.info == context.info }
+        guard !tempShownItemContexts.isEmpty else {
+            return
+        }
+
+        guard !MouseEvents.isButtonPressed() else {
+            Logger.itemManager.debug("Mouse button is down, so waiting to rehide")
+            runTempShownItemTimer(for: 3)
+            return
+        }
+        guard !tempShownItemContexts.contains(where: { $0.isShowingInterface }) else {
+            Logger.itemManager.debug("Menu bar item interface is shown, so waiting to rehide")
+            runTempShownItemTimer(for: 3)
+            return
+        }
+
+        Logger.itemManager.info("Rehiding temporarily shown items")
+
+        var failedContexts = [TempShownItemContext]()
+
+        let items = MenuBarItem.getMenuBarItems(onScreenOnly: false, activeSpaceOnly: true)
+
+        while let context = tempShownItemContexts.popLast() {
+            guard let item = items.first(where: { $0.info == context.info }) else {
                 continue
             }
-
-            let section: MenuBarSection.Name = context.section == .alwaysHidden && layout.alwaysHidden == nil
-                ? .hidden : context.section
-            if layout.section(for: item) != section {
-                let target = getTargetItem(for: context.returnDestination)
-                let destination = if
-                    layout.section(for: context.returnDestination) == section,
-                    !tempShownItemContexts.contains(where: { $0.info == target.info })
-                {
-                    context.returnDestination
-                } else {
-                    layout.destination(for: section)
-                }
-                guard let destination else { continue }
-                do {
-                    try await slowMove(item: item, to: destination)
-                    guard
-                        let updated = SectionLayout(),
-                        let moved = updated.items.first(matching: item.info),
-                        updated.section(for: moved) == section
-                    else {
-                        continue
-                    }
-                } catch {
-                    Logger.itemManager.error("Error returning \(item.logString) to its section: \(error)")
-                    continue
-                }
+            do {
+                try await slowMove(item: item, to: context.returnDestination)
+            } catch {
+                Logger.itemManager.error("Failed to rehide \(item.logString) (error: \(error))")
+                failedContexts.append(context)
             }
-            tempShownItemContexts.removeAll { $0.info == context.info }
+            await eventSleep()
         }
-        if let layout = SectionLayout() {
-            publishCache(from: layout)
+
+        if failedContexts.isEmpty {
+            tempShownItemsTimer?.invalidate()
+            tempShownItemsTimer = nil
+        } else {
+            tempShownItemContexts = failedContexts
+            Logger.itemManager.warning("Some items failed to rehide")
+            runTempShownItemTimer(for: 3)
         }
     }
+
 }
 
 // MARK: - Menu Bar Item Event Helper Types

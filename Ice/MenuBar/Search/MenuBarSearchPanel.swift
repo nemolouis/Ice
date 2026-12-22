@@ -310,7 +310,7 @@ private struct MenuBarSearchContentView: View {
         closePanel()
         Task {
             try await Task.sleep(for: .milliseconds(25))
-            itemManager.tempShowItem(item, mouseButton: .left)
+            itemManager.tempShowItem(item, clickWhenFinished: true, mouseButton: .left)
         }
     }
 }
